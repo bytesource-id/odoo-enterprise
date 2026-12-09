@@ -36,7 +36,6 @@ class TestSdWorxWizard(TestSdworxExportCommon):
             'date_from': '2026-01-12 00:00:00',
             'date_to': '2026-01-12 23:59:59',
             'work_entry_type_id': self.gto_work_entry_type.id,
-            'calendar_id': self.employee_georges.resource_calendar_id.id,
         })
 
         export_wizard = self.env['l10n_be.export.sdworx.leaves.wizard'].create({

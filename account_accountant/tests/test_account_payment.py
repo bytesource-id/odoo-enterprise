@@ -28,7 +28,7 @@ class TestAccountBillPayment(AccountTestInvoicingCommon):
 
         payment.action_draft()
         self.assertEqual(payment.state, 'draft')
-        self.assertEqual(payment.invoice_ids.payment_state, 'not_paid')
+        self.assertEqual(bill.payment_state, 'not_paid')
 
         payment.unlink()
         self.assertEqual(bill.payment_state, 'not_paid')

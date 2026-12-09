@@ -10,7 +10,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: Odoo Server 18.0+e\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-02-27 18:47+0000\n"
+"POT-Creation-Date: 2026-12-04 18:00+0000\n"
 "PO-Revision-Date: 2024-09-25 09:44+0000\n"
 "Last-Translator: Abe Manyo, 2025\n"
 "Language-Team: Indonesian (https://app.transifex.com/odoo/teams/41243/id/)\n"
@@ -171,8 +171,8 @@ msgstr "[CH] Federal Tax Administration of Switzerland"
 
 #. module: currency_rate_live
 #: model:ir.model.fields.selection,name:currency_rate_live.selection__res_company__currency_provider__mindicador
-msgid "[CL] Central Bank of Chile via mindicador.cl"
-msgstr "[CL] Central Bank of Chile via mindicador.cl"
+msgid "[CL] Central Bank of Chile"
+msgstr ""
 
 #. module: currency_rate_live
 #: model:ir.model.fields.selection,name:currency_rate_live.selection__res_company__currency_provider__banrepco
@@ -273,3 +273,6 @@ msgstr "[UY] Uruguayan Central Bank"
 #: model:ir.model.fields.selection,name:currency_rate_live.selection__res_company__currency_provider__xe_com
 msgid "xe.com"
 msgstr "xe.com"
+
+#~ msgid "[CL] Central Bank of Chile via mindicador.cl"
+#~ msgstr "[CL] Central Bank of Chile via mindicador.cl"

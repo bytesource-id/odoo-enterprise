@@ -1,6 +1,7 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
 from dateutil.relativedelta import relativedelta
+from freezegun import freeze_time
 
 from odoo import Command, fields
 from odoo.tests import Form, tagged
@@ -574,6 +575,7 @@ class TestInterCompanyPurchaseToSaleWithStock(TestInterCompanyRulesCommonStock):
         self.assertEqual(purchase_from_a.picking_ids.move_ids.lot_ids, lot)
         self.assertEqual(purchase_from_a.picking_ids.location_id, interco_location)
 
+    @freeze_time('2025-10-10')
     def test_dropship_third_company_to_customer(self):
         """ Checks that when the flow is the following :
             Comapny C -> Company B -> Company A -> Customer with all dropships, the

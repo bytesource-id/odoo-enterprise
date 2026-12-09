@@ -38,11 +38,11 @@ export class Softphone {
                 activity.user_id[0] === this.store.self.userId &&
                 (!searchBarInputValue ||
                     [
-                        activity.partner.name,
-                        activity.partner.displayName,
+                        activity.partner?.name,
+                        activity.partner?.displayName,
                         activity.mobile,
                         activity.phone,
-                        activity.name,
+                        activity.res_name,
                     ].some((x) => isSubstring(x, searchBarInputValue)))
         );
     }

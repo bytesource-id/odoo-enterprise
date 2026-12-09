@@ -216,7 +216,7 @@ class L10nBeExportSDWorxLeavesWizard(models.TransientModel):
                 ('employee_type', '!=', 'freelance'),
             ] if public_leave.calendar_id else [])
             number_of_days = (public_leave.date_to - public_leave.date_from).days + 1
-            for employee in employees:
+            for employee in employees.filtered(lambda emp: emp in prestations):
                 for i in range(number_of_days):
                     leave_date = pytz.utc.localize(public_leave.date_from).astimezone(pytz.timezone(self.env.user.tz or 'UTC')) + relativedelta(days=i)
                     date_str = leave_date.strftime('%Y%m%d')

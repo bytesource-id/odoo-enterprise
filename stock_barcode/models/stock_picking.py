@@ -89,7 +89,10 @@ class StockPicking(models.Model):
         lots = move_lines.lot_id
         partners = move_lines.owner_id | self.partner_id
         # Fetch all implied products in `self` and adds last used products to avoid additional rpc.
-        products = self.move_ids.product_id | move_lines.product_id
+        products = move_lines.product_id
+        # Preload the moves' products up to a limit, to keep huge pickings fast.
+        max_products = int(self.env['ir.config_parameter'].sudo().get_param('stock_barcode.preload_products_max', 3000))
+        products |= (self.move_ids.product_id - products)[:max(max_products - len(products), 0)]
         packagings = products.packaging_ids
 
         uoms = products.uom_id | move_lines.product_uom_id

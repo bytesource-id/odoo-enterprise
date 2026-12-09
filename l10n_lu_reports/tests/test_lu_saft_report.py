@@ -51,7 +51,6 @@ class TestLuSaftReport(TestSaftReport):
         cls.company_data['default_tax_sale'].sequence += 1
 
         # Create invoices
-
         invoices = cls.env['account.move'].create(
             list(starmap(cls._l10n_lu_saft_invoice_data, [
                 ('out_invoice', '2019-01-01', cls.partner_a, [
@@ -61,8 +60,30 @@ class TestLuSaftReport(TestSaftReport):
                 ('out_refund', '2019-03-01', cls.partner_a, [{'product': cls.product_a, 'quantity': 3.0, 'price_unit': 1000.0}]),
                 ('in_invoice', '2018-12-31', cls.partner_b, [{'product': cls.product_b, 'quantity': 10.0, 'price_unit': 800.0}]),
                 ('in_invoice', '2019-01-01', cls.partner_b, [{'product': cls.product_b, 'quantity': 10.0, 'price_unit': 800.0}]),
+                ('in_invoice', '2019-04-01', cls.partner_b, [
+                    {'product': cls.product_b, 'quantity': 10.0, 'price_unit': 800.0, 'tax_ids': cls.env.ref(f'account.{cls.company_data["company"].id}_lu_2015_tax_AB-EC-17').ids},
+                    {'product': cls.product_a, 'quantity': 1.0, 'price_unit': -10.0, 'tax_ids': cls.company_data['default_tax_purchase'].ids},
+                ]),
             ])))
         invoices.action_post()
+
+        # Create bank entry
+        bank_entry = cls.env['account.move'].create({
+            'date': '2019-01-01',
+            'move_type': 'entry',
+            'state': 'draft',
+            'journal_id': cls.company_data['default_journal_bank'].id,
+            'line_ids': [
+                Command.create({
+                    'account_id': account.id,
+                    field: 100.0,
+                    'name': 'Bank line',
+                }) for field, account in (
+                    ('debit', cls.company_data['default_journal_bank'].default_account_id),
+                    ('credit', cls.company_data['company'].transfer_account_id)
+            )]
+        })
+        bank_entry.action_post()
 
     @classmethod
     def _l10n_lu_saft_invoice_data(cls, move_type, invoice_date, partner, lines_data):
@@ -86,15 +107,81 @@ class TestLuSaftReport(TestSaftReport):
             return self.report_handler.l10n_lu_export_saft_to_xml(options)['file_content']
 
     def test_saft_report_errors(self):
+        # product_duplicate_ref and product_missing_ref
         invoice_data = list(starmap(self._l10n_lu_saft_invoice_data, [
             ('out_invoice', '2019-01-01', self.partner_a, [{'product': self.product_c, 'quantity': 5.0, 'price_unit': 1000.0}]),
             ('out_invoice', '2019-01-01', self.partner_a, [{'product': self.product_d, 'quantity': 5.0, 'price_unit': 1000.0}]),
         ]))
         new_invoices = self.env['account.move'].create(invoice_data)
         new_invoices.action_post()
+
+        # missing_code_6_partners and missing_code_7_partners
+        misc_journal_xml_id = f"account.{self.company_data['company'].id}_general"
+        _, misc_journal_id = self.env['ir.model.data']._xmlid_to_res_model_res_id(misc_journal_xml_id)
+
+        misc_entries = self.env['account.move'].create([{
+            'move_type': 'entry',
+            'date': '2019-01-01',
+            'journal_id': misc_journal_id,
+            'line_ids': [
+                Command.create({
+                    'account_id': self.company_data['default_account_expense'].id,
+                    'balance': 100,
+                    'name': 'Misc expense line',
+                }), Command.create({
+                    'account_id': self.company_data['default_account_revenue'].id,
+                    'balance': -100,
+                    'name': 'Misc reveivable line',
+                }),
+            ],
+        } for i in range(7)])
+        misc_entries[:2].line_ids.write({'partner_id': self.partner_a.id})
+        misc_entries[2].line_ids.write({'partner_id': self.partner_b.id})
+        misc_entries.action_post()
+        self.env.flush_all()
+
         with self.assertRaises(self.ReportException) as cm:
             self._l10n_lu_saft_generate_report()
-        self.assertEqual(set(cm.exception.errors), {'product_duplicate_ref', 'product_missing_ref'})
+        self.assertEqual(set(cm.exception.errors), {
+            'product_duplicate_ref', 'product_missing_ref',
+            'missing_code_6_partners', 'missing_code_7_partners'
+        })
+        self.assertListEqual([
+                cm.exception.errors['missing_code_6_partners']['message'],
+                cm.exception.errors['missing_code_7_partners']['message'],
+            ], [
+                '40 percent of class 6 lines are missing a partner.',
+                '33 percent of class 7 lines are missing a partner.'
+        ])
+
+    def test_saft_standard_account_mapping_subgroups(self):
+        company = self.company_data['company']
+        account_vals_list = []
+        test_cases = [
+            (f'account.{company.id}_lu_2020_account_5131', -100.0, '5131', '5132'),
+            (f'account.{company.id}_lu_2020_account_5132', 100.0, '5132', '5131'),
+            (f'account.{company.id}_lu_2020_account_5171', -100.0, '5171', '5172'),
+            (f'account.{company.id}_lu_2020_account_5172', 100.0, '5172', '5171'),
+            (f'account.{company.id}_lu_2011_account_484', -100.0, '484', '485'),
+            (f'account.{company.id}_lu_2011_account_485', 100.0, '485', '484'),
+
+        ]
+        for account_ref, balance, group_code, expected in test_cases:
+            account = self.env.ref(account_ref)
+            self.assertEqual(account.group_id.code_prefix_start, group_code)
+            account_vals_list.append({
+                'account': account,
+                'closing_balance': balance,
+            })
+
+        values = {
+            'company': company,
+            'account_vals_list': account_vals_list,
+        }
+        self.env['account.general.ledger.report.handler']._fill_l10n_lu_saft_report_account_values({}, values)
+
+        for account_vals, (_, _, _, expected) in zip(account_vals_list, test_cases):
+            self.assertEqual(account_vals['standard_account'], expected)
 
     def test_saft_report_values(self):
         self.assertXmlTreeEqual(
@@ -134,65 +221,81 @@ class TestLuSaftReport(TestSaftReport):
                     <MasterFiles>
                         <GeneralLedgerAccounts>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>142000</AccountID>
                                 <AccountDescription>Result for the financial year</AccountDescription>
-                                <StandardAccountID>142000</StandardAccountID>
+                                <StandardAccountID>142</StandardAccountID>
                                 <AccountType>Current Year Earni</AccountType>
                                 <OpeningDebitBalance>8000.00</OpeningDebitBalance>
                                 <ClosingDebitBalance>8000.00</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>401100</AccountID>
                                 <AccountDescription>Customers</AccountDescription>
-                                <StandardAccountID>401100</StandardAccountID>
+                                <StandardAccountID>4011</StandardAccountID>
                                 <AccountType>Receivable</AccountType>
                                 <OpeningDebitBalance>0.00</OpeningDebitBalance>
                                 <ClosingDebitBalance>3568.50</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>421611</AccountID>
                                 <AccountDescription>VAT paid and recoverable</AccountDescription>
                                 <StandardAccountID>421611</StandardAccountID>
                                 <AccountType>Current Assets</AccountType>
                                 <OpeningDebitBalance>1360.00</OpeningDebitBalance>
-                                <ClosingDebitBalance>2720.00</ClosingDebitBalance>
+                                <ClosingDebitBalance>4078.30</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>441111</AccountID>
                                 <AccountDescription>Suppliers (copy)</AccountDescription>
-                                <StandardAccountID>441111</StandardAccountID>
+                                <StandardAccountID>44111</StandardAccountID>
                                 <AccountType>Payable</AccountType>
                                 <OpeningCreditBalance>9360.00</OpeningCreditBalance>
-                                <ClosingCreditBalance>18720.00</ClosingCreditBalance>
+                                <ClosingCreditBalance>26708.30</ClosingCreditBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>461411</AccountID>
                                 <AccountDescription>VAT received</AccountDescription>
                                 <StandardAccountID>461411</StandardAccountID>
                                 <AccountType>Current Liabilitie</AccountType>
                                 <OpeningDebitBalance>0.00</OpeningDebitBalance>
-                                <ClosingCreditBalance>1068.50</ClosingCreditBalance>
+                                <ClosingCreditBalance>2428.50</ClosingCreditBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>513001</AccountID>
+                                <AccountDescription>Bank</AccountDescription>
+                                <StandardAccountID>5131</StandardAccountID>
+                                <AccountType>Bank and Cash</AccountType>
+                                <OpeningDebitBalance>0.00</OpeningDebitBalance>
+                                <ClosingDebitBalance>100.00</ClosingDebitBalance>
+                            </Account>
+                            <Account>
+                                <AccountID>517001</AccountID>
+                                <AccountDescription>Liquidity Transfer</AccountDescription>
+                                <StandardAccountID>5172</StandardAccountID>
+                                <AccountType>Current Assets</AccountType>
+                                <OpeningDebitBalance>0.00</OpeningDebitBalance>
+                                <ClosingCreditBalance>100.00</ClosingCreditBalance>
+                            </Account>
+                            <Account>
+                                <AccountID>601000.1</AccountID>
                                 <AccountDescription>Purchases of raw materials</AccountDescription>
-                                <StandardAccountID>601000.1</StandardAccountID>
+                                <StandardAccountID>601</StandardAccountID>
                                 <AccountType>Expenses</AccountType>
                                 <OpeningDebitBalance>0.00</OpeningDebitBalance>
-                                <ClosingDebitBalance>8000.00</ClosingDebitBalance>
+                                <ClosingDebitBalance>15990.00</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>702100</AccountID>
                                 <AccountDescription>Sales of finished goods</AccountDescription>
-                                <StandardAccountID>702100</StandardAccountID>
+                                <StandardAccountID>7021</StandardAccountID>
                                 <AccountType>Income</AccountType>
                                 <OpeningDebitBalance>0.00</OpeningDebitBalance>
                                 <ClosingCreditBalance>2000.00</ClosingCreditBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>702100.1</AccountID>
                                 <AccountDescription>Sales of finished goods</AccountDescription>
-                                <StandardAccountID>702100.1</StandardAccountID>
+                                <StandardAccountID>7021</StandardAccountID>
                                 <AccountType>Income</AccountType>
                                 <OpeningDebitBalance>0.00</OpeningDebitBalance>
                                 <ClosingCreditBalance>500.00</ClosingCreditBalance>
@@ -235,12 +338,12 @@ class TestLuSaftReport(TestSaftReport):
                                 </Contact>
                                 <SupplierID>___ignore___</SupplierID>
                                 <OpeningCreditBalance>9360.00</OpeningCreditBalance>
-                                <ClosingCreditBalance>18720.00</ClosingCreditBalance>
+                                <ClosingCreditBalance>26708.30</ClosingCreditBalance>
                             </Supplier>
                         </Suppliers>
                         <TaxTable>
                             <TaxTableEntry>
-                                <TaxType>___ignore___</TaxType>
+                                <TaxType>TVA</TaxType>
                                 <Description>Taxe sur la valeur ajoutée</Description>
                                 <TaxCodeDetails>
                                     <TaxCode>___ignore___</TaxCode>
@@ -250,7 +353,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </TaxCodeDetails>
                             </TaxTableEntry>
                             <TaxTableEntry>
-                                <TaxType>___ignore___</TaxType>
+                                <TaxType>TVA</TaxType>
                                 <Description>Taxe sur la valeur ajoutée</Description>
                                 <TaxCodeDetails>
                                     <TaxCode>___ignore___</TaxCode>
@@ -260,11 +363,21 @@ class TestLuSaftReport(TestSaftReport):
                                 </TaxCodeDetails>
                             </TaxTableEntry>
                             <TaxTableEntry>
-                                <TaxType>___ignore___</TaxType>
+                                <TaxType>TVA</TaxType>
                                 <Description>Taxe sur la valeur ajoutée</Description>
                                 <TaxCodeDetails>
                                     <TaxCode>___ignore___</TaxCode>
                                     <Description>17% S</Description>
+                                    <TaxPercentage>17.0</TaxPercentage>
+                                    <Country>LU</Country>
+                                </TaxCodeDetails>
+                            </TaxTableEntry>
+                            <TaxTableEntry>
+                                <TaxType>TVA</TaxType>
+                                <Description>Taxe sur la valeur ajoutée</Description>
+                                <TaxCodeDetails>
+                                    <TaxCode>___ignore___</TaxCode>
+                                    <Description>17% EC G</Description>
                                     <TaxPercentage>17.0</TaxPercentage>
                                     <Country>LU</Country>
                                 </TaxCodeDetails>
@@ -317,9 +430,9 @@ class TestLuSaftReport(TestSaftReport):
                         </Owners>
                     </MasterFiles>
                     <GeneralLedgerEntries>
-                        <NumberOfEntries>3</NumberOfEntries>
-                        <TotalDebit>19948.50</TotalDebit>
-                        <TotalCredit>19948.50</TotalCredit>
+                        <NumberOfEntries>5</NumberOfEntries>
+                        <TotalDebit>29408.50</TotalDebit>
+                        <TotalCredit>29408.50</TotalCredit>
                         <Journal>
                             <JournalID>___ignore___</JournalID>
                             <Description>Customer Invoices</Description>
@@ -336,16 +449,15 @@ class TestLuSaftReport(TestSaftReport):
                                 <CustomerID>___ignore___</CustomerID>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <CustomerID>___ignore___</CustomerID>
                                     <Description>[PA] product_a</Description>
                                     <CreditAmount>
                                         <Amount>5000.00</Amount>
                                     </CreditAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>5500.00</TaxBase>
@@ -355,7 +467,7 @@ class TestLuSaftReport(TestSaftReport):
                                         </TaxAmount>
                                     </TaxInformation>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>10.0</TaxPercentage>
                                         <TaxBase>5000.00</TaxBase>
@@ -367,16 +479,15 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100.1</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <CustomerID>___ignore___</CustomerID>
                                     <Description>[PB] product_b</Description>
                                     <CreditAmount>
                                         <Amount>500.00</Amount>
                                     </CreditAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>550.00</TaxBase>
@@ -386,7 +497,7 @@ class TestLuSaftReport(TestSaftReport):
                                         </TaxAmount>
                                     </TaxInformation>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>10.0</TaxPercentage>
                                         <TaxBase>500.00</TaxBase>
@@ -398,7 +509,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>461411</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
@@ -408,7 +519,7 @@ class TestLuSaftReport(TestSaftReport):
                                     </CreditAmount>
                                 </Line><Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>461411</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
@@ -419,7 +530,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>401100</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
@@ -441,16 +552,15 @@ class TestLuSaftReport(TestSaftReport):
                                 <CustomerID>___ignore___</CustomerID>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <ValueDate>2019-03-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <CustomerID>___ignore___</CustomerID>
                                     <Description>[PA] product_a</Description>
                                     <DebitAmount>
                                         <Amount>3000.00</Amount>
                                     </DebitAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>3000.00</TaxBase>
@@ -462,7 +572,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>461411</AccountID>
                                     <ValueDate>2019-03-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
@@ -473,7 +583,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>401100</AccountID>
                                     <ValueDate>2019-03-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
@@ -500,16 +610,15 @@ class TestLuSaftReport(TestSaftReport):
                                 <SupplierID>___ignore___</SupplierID>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>601000.1</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>[PB] product_b</Description>
                                     <DebitAmount>
                                         <Amount>8000.00</Amount>
                                     </DebitAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>8000.00</TaxBase>
@@ -521,7 +630,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>421611</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <SupplierID>___ignore___</SupplierID>
@@ -532,7 +641,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>441111</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <SupplierID>___ignore___</SupplierID>
@@ -543,13 +652,154 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>441111</AccountID>
                                     <ValueDate>2019-01-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <SupplierID>___ignore___</SupplierID>
                                     <Description>installment #2</Description>
                                     <CreditAmount>
                                         <Amount>6552.00</Amount>
+                                    </CreditAmount>
+                                </Line>
+                            </Transaction>
+                            <Transaction>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Period>04</Period>
+                                <PeriodYear>2019</PeriodYear>
+                                <TransactionDate>2019-04-01</TransactionDate>
+                                <TransactionType>in_invoic</TransactionType>
+                                <Description>BILL/2019/04/0001</Description>
+                                <SystemEntryDate>___ignore___</SystemEntryDate>
+                                <GLPostingDate>2019-04-01</GLPostingDate>
+                                <SupplierID>___ignore___</SupplierID>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>601000.1</AccountID>
+                                    <ValueDate>2019-04-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <Description>[PB] product_b</Description>
+                                    <DebitAmount>
+                                        <Amount>8000.00</Amount>
+                                    </DebitAmount>
+                                    <TaxInformation>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>8000.00</TaxBase>
+                                        <TaxBaseDescription>17% EC G</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>1360.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>601000.1</AccountID>
+                                    <ValueDate>2019-04-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <Description>[PA] product_a</Description>
+                                    <CreditAmount>
+                                        <Amount>10.00</Amount>
+                                    </CreditAmount>
+                                    <TaxInformation>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>10.00</TaxBase>
+                                        <TaxBaseDescription>17% S</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>1.70</Amount>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>421611</AccountID>
+                                    <ValueDate>2019-04-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>17% EC G</Description>
+                                    <DebitAmount>
+                                        <Amount>1360.00</Amount>
+                                    </DebitAmount>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>461411</AccountID>
+                                    <ValueDate>2019-04-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>17% EC G</Description>
+                                    <CreditAmount>
+                                        <Amount>1360.00</Amount>
+                                    </CreditAmount>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>421611</AccountID>
+                                    <ValueDate>2019-04-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>17% S</Description>
+                                    <CreditAmount>
+                                        <Amount>1.70</Amount>
+                                    </CreditAmount>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>441111</AccountID>
+                                    <ValueDate>2019-04-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>installment #1</Description>
+                                    <CreditAmount>
+                                        <Amount>2396.49</Amount>
+                                    </CreditAmount>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>441111</AccountID>
+                                    <ValueDate>2019-04-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>installment #2</Description>
+                                    <CreditAmount>
+                                        <Amount>5591.81</Amount>
+                                    </CreditAmount>
+                                </Line>
+                            </Transaction>
+                        </Journal>
+                        <Journal>
+                            <JournalID>___ignore___</JournalID>
+                            <Description>Bank</Description>
+                            <Type>bank</Type>
+                            <Transaction>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Period>01</Period>
+                                <PeriodYear>2019</PeriodYear>
+                                <TransactionDate>2019-01-01</TransactionDate>
+                                <TransactionType>entry</TransactionType>
+                                <Description>BNK1/2019/00001</Description>
+                                <SystemEntryDate>___ignore___</SystemEntryDate>
+                                <GLPostingDate>2019-01-01</GLPostingDate>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>513001</AccountID>
+                                    <ValueDate>2019-01-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <Description>Bank line</Description>
+                                    <DebitAmount>
+                                        <Amount>100.00</Amount>
+                                    </DebitAmount>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>517001</AccountID>
+                                    <ValueDate>2019-01-01</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <Description>Bank line</Description>
+                                    <CreditAmount>
+                                        <Amount>100.00</Amount>
                                     </CreditAmount>
                                 </Line>
                             </Transaction>
@@ -577,7 +827,7 @@ class TestLuSaftReport(TestSaftReport):
                                 <GLPostingDate>2019-01-01</GLPostingDate>
                                 <TransactionID>___ignore___</TransactionID>
                                 <Line>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <OrderReferences>
                                         <OriginatingON>INV/2019/00001</OriginatingON>
                                         <OrderDate>2019-01-01</OrderDate>
@@ -594,7 +844,7 @@ class TestLuSaftReport(TestSaftReport):
                                     </InvoiceLineAmount>
                                     <DebitCreditIndicator>C</DebitCreditIndicator>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>5500.00</TaxBase>
@@ -604,7 +854,7 @@ class TestLuSaftReport(TestSaftReport):
                                         </TaxAmount>
                                     </TaxInformation>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>10.0</TaxPercentage>
                                         <TaxBase>5000.00</TaxBase>
@@ -615,7 +865,7 @@ class TestLuSaftReport(TestSaftReport):
                                     </TaxInformation>
                                 </Line>
                                 <Line>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100.1</AccountID>
                                     <OrderReferences>
                                         <OriginatingON>INV/2019/00001</OriginatingON>
                                         <OrderDate>2019-01-01</OrderDate>
@@ -632,7 +882,7 @@ class TestLuSaftReport(TestSaftReport):
                                     </InvoiceLineAmount>
                                     <DebitCreditIndicator>C</DebitCreditIndicator>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>550.00</TaxBase>
@@ -642,7 +892,7 @@ class TestLuSaftReport(TestSaftReport):
                                         </TaxAmount>
                                     </TaxInformation>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>10.0</TaxPercentage>
                                         <TaxBase>500.00</TaxBase>
@@ -654,7 +904,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <DocumentTotals>
                                     <TaxInformationTotals>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>10.0</TaxPercentage>
                                         <TaxBase>5500.00</TaxBase>
@@ -664,7 +914,7 @@ class TestLuSaftReport(TestSaftReport):
                                         </TaxAmount>
                                     </TaxInformationTotals>
                                     <TaxInformationTotals>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>6050.00</TaxBase>
@@ -694,7 +944,7 @@ class TestLuSaftReport(TestSaftReport):
                                 <GLPostingDate>2019-03-01</GLPostingDate>
                                 <TransactionID>___ignore___</TransactionID>
                                 <Line>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <OrderReferences>
                                         <OriginatingON>RINV/2019/00001</OriginatingON>
                                         <OrderDate>2019-03-01</OrderDate>
@@ -711,7 +961,7 @@ class TestLuSaftReport(TestSaftReport):
                                     </InvoiceLineAmount>
                                     <DebitCreditIndicator>D</DebitCreditIndicator>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>3000.00</TaxBase>
@@ -723,7 +973,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <DocumentTotals>
                                     <TaxInformationTotals>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>3000.00</TaxBase>
@@ -738,68 +988,165 @@ class TestLuSaftReport(TestSaftReport):
                             </Invoice>
                         </SalesInvoices>
                         <PurchaseInvoices>
-                        <NumberOfEntries>1</NumberOfEntries>
-                        <TotalDebit>8000.00</TotalDebit>
-                        <TotalCredit>0.00</TotalCredit>
-                        <Invoice>
-                            <InvoiceNo>BILL/2019/01/0001</InvoiceNo>
-                            <SupplierInfo>
-                                <SupplierID>___ignore___</SupplierID>
-                                <BillingAddress>
-                                    <City>Garnich</City>
-                                    <PostalCode>L-8353</PostalCode>
-                                    <Country>LU</Country>
-                                </BillingAddress>
-                            </SupplierInfo>
-                            <Period>01</Period>
-                            <PeriodYear>2019</PeriodYear>
-                            <InvoiceDate>2019-01-01</InvoiceDate>
-                            <InvoiceType>in_invoic</InvoiceType>
-                            <GLPostingDate>2019-01-01</GLPostingDate>
-                            <TransactionID>___ignore___</TransactionID>
-                            <Line>
-                                <AccountID>___ignore___</AccountID>
-                                <OrderReferences>
-                                    <OriginatingON>BILL/2019/01/0001</OriginatingON>
-                                    <OrderDate>2019-01-01</OrderDate>
-                                </OrderReferences>
-                                <ProductCode>PB</ProductCode>
-                                <ProductDescription>[PB] product_b</ProductDescription>
-                                <Quantity>10.0</Quantity>
-                                <InvoiceUOM>Dozens</InvoiceUOM>
-                                <UnitPrice>800.00</UnitPrice>
-                                <TaxPointDate>2019-01-01</TaxPointDate>
-                                <Description>[PB] product_b</Description>
-                                <InvoiceLineAmount>
-                                    <Amount>8000.00</Amount>
-                                </InvoiceLineAmount>
-                                <DebitCreditIndicator>D</DebitCreditIndicator>
-                                <TaxInformation>
-                                    <TaxType>___ignore___</TaxType>
-                                    <TaxCode>___ignore___</TaxCode>
-                                    <TaxPercentage>17.0</TaxPercentage>
-                                    <TaxBase>8000.00</TaxBase>
-                                    <TaxBaseDescription>17% S</TaxBaseDescription>
-                                    <TaxAmount>
-                                        <Amount>1360.00</Amount>
-                                    </TaxAmount>
-                                </TaxInformation>
-                            </Line>
-                            <DocumentTotals>
-                                <TaxInformationTotals>
-                                    <TaxType>___ignore___</TaxType>
-                                    <TaxCode>___ignore___</TaxCode>
-                                    <TaxPercentage>17.0</TaxPercentage>
-                                    <TaxBase>8000.00</TaxBase>
-                                    <TaxBaseDescription>17% S</TaxBaseDescription>
-                                    <TaxAmount>
-                                        <Amount>1360.00</Amount>
-                                    </TaxAmount>
-                                </TaxInformationTotals>
-                                <NetTotal>-8000.00</NetTotal>
-                                <GrossTotal>-9360.00</GrossTotal>
-                            </DocumentTotals>
-                        </Invoice>
+                            <NumberOfEntries>2</NumberOfEntries>
+                            <TotalDebit>16000.00</TotalDebit>
+                            <TotalCredit>10.00</TotalCredit>
+                            <Invoice>
+                                <InvoiceNo>BILL/2019/01/0001</InvoiceNo>
+                                <SupplierInfo>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <BillingAddress>
+                                        <City>Garnich</City>
+                                        <PostalCode>L-8353</PostalCode>
+                                        <Country>LU</Country>
+                                    </BillingAddress>
+                                </SupplierInfo>
+                                <Period>01</Period>
+                                <PeriodYear>2019</PeriodYear>
+                                <InvoiceDate>2019-01-01</InvoiceDate>
+                                <InvoiceType>in_invoic</InvoiceType>
+                                <GLPostingDate>2019-01-01</GLPostingDate>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Line>
+                                    <AccountID>601000.1</AccountID>
+                                    <OrderReferences>
+                                        <OriginatingON>BILL/2019/01/0001</OriginatingON>
+                                        <OrderDate>2019-01-01</OrderDate>
+                                    </OrderReferences>
+                                    <ProductCode>PB</ProductCode>
+                                    <ProductDescription>[PB] product_b</ProductDescription>
+                                    <Quantity>10.0</Quantity>
+                                    <InvoiceUOM>Dozens</InvoiceUOM>
+                                    <UnitPrice>800.00</UnitPrice>
+                                    <TaxPointDate>2019-01-01</TaxPointDate>
+                                    <Description>[PB] product_b</Description>
+                                    <InvoiceLineAmount>
+                                        <Amount>8000.00</Amount>
+                                    </InvoiceLineAmount>
+                                    <DebitCreditIndicator>D</DebitCreditIndicator>
+                                    <TaxInformation>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>8000.00</TaxBase>
+                                        <TaxBaseDescription>17% S</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>1360.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <DocumentTotals>
+                                    <TaxInformationTotals>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>8000.00</TaxBase>
+                                        <TaxBaseDescription>17% S</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>1360.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformationTotals>
+                                    <NetTotal>-8000.00</NetTotal>
+                                    <GrossTotal>-9360.00</GrossTotal>
+                                </DocumentTotals>
+                            </Invoice>
+                            <Invoice>
+                                <InvoiceNo>BILL/2019/04/0001</InvoiceNo>
+                                <SupplierInfo>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <BillingAddress>
+                                        <City>Garnich</City>
+                                        <PostalCode>L-8353</PostalCode>
+                                        <Country>LU</Country>
+                                    </BillingAddress>
+                                </SupplierInfo>
+                                <Period>04</Period>
+                                <PeriodYear>2019</PeriodYear>
+                                <InvoiceDate>2019-04-01</InvoiceDate>
+                                <InvoiceType>in_invoic</InvoiceType>
+                                <GLPostingDate>2019-04-01</GLPostingDate>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Line>
+                                    <AccountID>601000.1</AccountID>
+                                    <OrderReferences>
+                                        <OriginatingON>BILL/2019/04/0001</OriginatingON>
+                                        <OrderDate>2019-04-01</OrderDate>
+                                    </OrderReferences>
+                                    <ProductCode>PB</ProductCode>
+                                    <ProductDescription>[PB] product_b</ProductDescription>
+                                    <Quantity>10.0</Quantity>
+                                    <InvoiceUOM>Dozens</InvoiceUOM>
+                                    <UnitPrice>800.00</UnitPrice>
+                                    <TaxPointDate>2019-04-01</TaxPointDate>
+                                    <Description>[PB] product_b</Description>
+                                    <InvoiceLineAmount>
+                                        <Amount>8000.00</Amount>
+                                    </InvoiceLineAmount>
+                                    <DebitCreditIndicator>D</DebitCreditIndicator>
+                                    <TaxInformation>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>8000.00</TaxBase>
+                                        <TaxBaseDescription>17% EC G</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>1360.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <Line>
+                                    <AccountID>601000.1</AccountID>
+                                    <OrderReferences>
+                                        <OriginatingON>BILL/2019/04/0001</OriginatingON>
+                                        <OrderDate>2019-04-01</OrderDate>
+                                    </OrderReferences>
+                                    <ProductCode>PA</ProductCode>
+                                    <ProductDescription>[PA] product_a</ProductDescription>
+                                    <Quantity>1.0</Quantity>
+                                    <InvoiceUOM>Units</InvoiceUOM>
+                                    <UnitPrice>-10.00</UnitPrice>
+                                    <TaxPointDate>2019-04-01</TaxPointDate>
+                                    <Description>[PA] product_a</Description>
+                                    <InvoiceLineAmount>
+                                        <Amount>10.00</Amount>
+                                    </InvoiceLineAmount>
+                                    <DebitCreditIndicator>C</DebitCreditIndicator>
+                                    <TaxInformation>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>10.00</TaxBase>
+                                        <TaxBaseDescription>17% S</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>1.70</Amount>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <DocumentTotals>
+                                    <TaxInformationTotals>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>8000.00</TaxBase>
+                                        <TaxBaseDescription>17% EC G</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>1360.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformationTotals>
+                                    <TaxInformationTotals>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>10.00</TaxBase>
+                                        <TaxBaseDescription>17% S</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>-1.70</Amount>
+                                        </TaxAmount>
+                                    </TaxInformationTotals>
+                                    <NetTotal>-7990.00</NetTotal>
+                                    <GrossTotal>-7988.30</GrossTotal>
+                                </DocumentTotals>
+                            </Invoice>
                         </PurchaseInvoices>
                     </SourceDocuments>
                 </AuditFile>
@@ -892,6 +1239,34 @@ class TestLuSaftReport(TestSaftReport):
 
         bill_forex.action_post()
 
+        # add partner A to the customers & suppliers list
+        partner_a_bill = bill.copy(default={
+            'partner_id': self.partner_a.id,
+            'invoice_date': '2025-12-31',
+        })
+        partner_a_bill.action_post()
+        charges_produits_entry = self.env['account.move'].create({
+            'move_type': 'entry',
+            'date': '2025-12-31',
+            'auto_post': 'no',
+            'state': 'draft',
+            'line_ids': [
+                Command.create({
+                    'name': 'Charges line',
+                    'partner_id': self.partner_a.id,
+                    'account_id': self.env.ref(f'account.{self.company_data["company"].id}_lu_2020_account_601').id,
+                    'balance': 100.0,
+                }),
+                Command.create({
+                    'name': 'Produits line',
+                    'partner_id': partner_c.id,
+                    'account_id': self.env.ref(f'account.{self.company_data["company"].id}_lu_2020_account_7021').id,
+                    'balance': -100.0,
+                })
+            ],
+        })
+        charges_produits_entry.action_post()
+
         self.env.flush_all()
 
         report = self.env.ref('account_reports.general_ledger_report')
@@ -933,71 +1308,105 @@ class TestLuSaftReport(TestSaftReport):
                     <MasterFiles>
                         <GeneralLedgerAccounts>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>142000</AccountID>
                                 <AccountDescription>Result for the financial year</AccountDescription>
-                                <StandardAccountID>142000</StandardAccountID>
+                                <StandardAccountID>142</StandardAccountID>
                                 <AccountType>Current Year Earni</AccountType>
-                                <OpeningDebitBalance>13500.00</OpeningDebitBalance>
-                                <ClosingDebitBalance>13500.00</ClosingDebitBalance>
+                                <OpeningDebitBalance>21490.00</OpeningDebitBalance>
+                                <ClosingDebitBalance>21490.00</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>401100</AccountID>
                                 <AccountDescription>Customers</AccountDescription>
-                                <StandardAccountID>401100</StandardAccountID>
+                                <StandardAccountID>4011</StandardAccountID>
                                 <AccountType>Receivable</AccountType>
                                 <OpeningDebitBalance>3919.50</OpeningDebitBalance>
                                 <ClosingDebitBalance>3685.50</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>421611</AccountID>
                                 <AccountDescription>VAT paid and recoverable</AccountDescription>
                                 <StandardAccountID>421611</StandardAccountID>
                                 <AccountType>Current Assets</AccountType>
-                                <OpeningDebitBalance>2720.00</OpeningDebitBalance>
-                                <ClosingDebitBalance>2771.00</ClosingDebitBalance>
+                                <OpeningDebitBalance>4078.30</OpeningDebitBalance>
+                                <ClosingDebitBalance>4163.30</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>441110</AccountID>
                                 <AccountDescription>Suppliers</AccountDescription>
-                                <StandardAccountID>___ignore___</StandardAccountID>
+                                <StandardAccountID>44111</StandardAccountID>
                                 <AccountType>Payable</AccountType>
                                 <OpeningDebitBalance>0.00</OpeningDebitBalance>
-                                <ClosingCreditBalance>351.00</ClosingCreditBalance>
+                                <ClosingCreditBalance>585.00</ClosingCreditBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>441111</AccountID>
                                 <AccountDescription>Suppliers (copy)</AccountDescription>
-                                <StandardAccountID>___ignore___</StandardAccountID>
+                                <StandardAccountID>44111</StandardAccountID>
                                 <AccountType>Payable</AccountType>
-                                <OpeningCreditBalance>18720.00</OpeningCreditBalance>
-                                <ClosingCreditBalance>18720.00</ClosingCreditBalance>
+                                <OpeningCreditBalance>26708.30</OpeningCreditBalance>
+                                <ClosingCreditBalance>26708.30</ClosingCreditBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>461411</AccountID>
                                 <AccountDescription>VAT received</AccountDescription>
-                                <StandardAccountID>___ignore___</StandardAccountID>
+                                <StandardAccountID>461411</StandardAccountID>
                                 <AccountType>Current Liabilitie</AccountType>
-                                <OpeningCreditBalance>1119.50</OpeningCreditBalance>
-                                <ClosingCreditBalance>1085.50</ClosingCreditBalance>
+                                <OpeningCreditBalance>2479.50</OpeningCreditBalance>
+                                <ClosingCreditBalance>2445.50</ClosingCreditBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>513001</AccountID>
+                                <AccountDescription>Bank</AccountDescription>
+                                <StandardAccountID>5131</StandardAccountID>
+                                <AccountType>Bank and Cash</AccountType>
+                                <OpeningDebitBalance>100.00</OpeningDebitBalance>
+                                <ClosingDebitBalance>100.00</ClosingDebitBalance>
+                            </Account>
+                            <Account>
+                                <AccountID>517001</AccountID>
+                                <AccountDescription>Liquidity Transfer</AccountDescription>
+                                <StandardAccountID>5172</StandardAccountID>
+                                <AccountType>Current Assets</AccountType>
+                                <OpeningCreditBalance>100.00</OpeningCreditBalance>
+                                <ClosingCreditBalance>100.00</ClosingCreditBalance>
+                            </Account>
+                            <Account>
+                                <AccountID>601000</AccountID>
                                 <AccountDescription>Purchases of raw materials</AccountDescription>
-                                <StandardAccountID>601000</StandardAccountID>
+                                <StandardAccountID>601</StandardAccountID>
                                 <AccountType>Expenses</AccountType>
                                 <OpeningDebitBalance>0.00</OpeningDebitBalance>
-                                <ClosingDebitBalance>300.00</ClosingDebitBalance>
+                                <ClosingDebitBalance>600.00</ClosingDebitBalance>
                             </Account>
                             <Account>
-                                <AccountID>___ignore___</AccountID>
+                                <AccountID>702100</AccountID>
                                 <AccountDescription>Sales of finished goods</AccountDescription>
-                                <StandardAccountID>702100</StandardAccountID>
+                                <StandardAccountID>7021</StandardAccountID>
                                 <AccountType>Income</AccountType>
                                 <OpeningCreditBalance>300.00</OpeningCreditBalance>
-                                <ClosingCreditBalance>100.00</ClosingCreditBalance>
+                                <ClosingCreditBalance>200.00</ClosingCreditBalance>
                             </Account>
                         </GeneralLedgerAccounts>
                         <Customers>
+                            <Customer>
+                                <Name>partner_a</Name>
+                                <Address>
+                                    <City>Garnich</City>
+                                    <PostalCode>L-8353</PostalCode>
+                                    <Country>LU</Country>
+                                </Address>
+                                <Contact>
+                                    <ContactPerson>
+                                        <FirstName>NotUsed</FirstName>
+                                        <LastName>partner_a</LastName>
+                                    </ContactPerson>
+                                    <Telephone>+352 24 11 11 11</Telephone>
+                                </Contact>
+                                <CustomerID>___ignore___</CustomerID>
+                                <OpeningDebitBalance>3568.50</OpeningDebitBalance>
+                                <ClosingDebitBalance>3568.50</ClosingDebitBalance>
+                            </Customer>
                             <Customer>
                                 <Name>partner c</Name>
                                 <Address>
@@ -1019,6 +1428,24 @@ class TestLuSaftReport(TestSaftReport):
                         </Customers>
                         <Suppliers>
                             <Supplier>
+                                <Name>partner_a</Name>
+                                <Address>
+                                    <City>Garnich</City>
+                                    <PostalCode>L-8353</PostalCode>
+                                    <Country>LU</Country>
+                                </Address>
+                                <Contact>
+                                    <ContactPerson>
+                                        <FirstName>NotUsed</FirstName>
+                                        <LastName>partner_a</LastName>
+                                    </ContactPerson>
+                                    <Telephone>+352 24 11 11 11</Telephone>
+                                </Contact>
+                                <SupplierID>___ignore___</SupplierID>
+                                <OpeningDebitBalance>0.00</OpeningDebitBalance>
+                                <ClosingCreditBalance>234.00</ClosingCreditBalance>
+                            </Supplier>
+                            <Supplier>
                                 <Name>partner c</Name>
                                 <Address>
                                     <City>Garnich</City>
@@ -1039,7 +1466,7 @@ class TestLuSaftReport(TestSaftReport):
                         </Suppliers>
                         <TaxTable>
                             <TaxTableEntry>
-                                <TaxType>___ignore___</TaxType>
+                                <TaxType>TVA</TaxType>
                                 <Description>Taxe sur la valeur ajoutée</Description>
                                 <TaxCodeDetails>
                                     <TaxCode>___ignore___</TaxCode>
@@ -1049,7 +1476,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </TaxCodeDetails>
                             </TaxTableEntry>
                             <TaxTableEntry>
-                                <TaxType>___ignore___</TaxType>
+                                <TaxType>TVA</TaxType>
                                 <Description>Taxe sur la valeur ajoutée</Description>
                                 <TaxCodeDetails>
                                     <TaxCode>___ignore___</TaxCode>
@@ -1094,9 +1521,9 @@ class TestLuSaftReport(TestSaftReport):
                         </Owners>
                     </MasterFiles>
                     <GeneralLedgerEntries>
-                        <NumberOfEntries>4</NumberOfEntries>
-                        <TotalDebit>819.00</TotalDebit>
-                        <TotalCredit>819.00</TotalCredit>
+                        <NumberOfEntries>6</NumberOfEntries>
+                        <TotalDebit>1153.00</TotalDebit>
+                        <TotalCredit>1153.00</TotalCredit>
                         <Journal>
                             <JournalID>___ignore___</JournalID>
                             <Description>Customer Invoices</Description>
@@ -1114,16 +1541,15 @@ class TestLuSaftReport(TestSaftReport):
                                 <SupplierID>___ignore___</SupplierID>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <CustomerID>___ignore___</CustomerID>
                                     <Description>[PA] product_a</Description>
                                     <DebitAmount>
                                         <Amount>300.00</Amount>
                                     </DebitAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>300.00</TaxBase>
@@ -1135,10 +1561,11 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>401100</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>___ignore___</Description>
                                     <CreditAmount>
                                         <Amount>351.00</Amount>
@@ -1146,10 +1573,11 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>461411</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>___ignore___</Description>
                                     <DebitAmount>
                                         <Amount>51.00</Amount>
@@ -1169,16 +1597,15 @@ class TestLuSaftReport(TestSaftReport):
                                 <SupplierID>___ignore___</SupplierID>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <CustomerID>___ignore___</CustomerID>
                                     <Description>[PA] product_a</Description>
                                     <CreditAmount>
                                         <Amount>100.00</Amount>
                                     </CreditAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>100.00</TaxBase>
@@ -1190,10 +1617,11 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>461411</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>___ignore___</Description>
                                     <CreditAmount>
                                         <Amount>17.00</Amount>
@@ -1201,10 +1629,11 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>401100</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>INV/2025/00002</Description>
                                     <DebitAmount>
                                         <Amount>117.00</Amount>
@@ -1229,16 +1658,15 @@ class TestLuSaftReport(TestSaftReport):
                                 <SupplierID>___ignore___</SupplierID>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>601000</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <CustomerID>___ignore___</CustomerID>
                                     <Description>[PA] product_a</Description>
                                     <DebitAmount>
                                         <Amount>200.00</Amount>
                                     </DebitAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>200.00</TaxBase>
@@ -1250,10 +1678,11 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>421611</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>___ignore___</Description>
                                     <DebitAmount>
                                         <Amount>34.00</Amount>
@@ -1261,10 +1690,11 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>441110</AccountID>
                                     <ValueDate>2025-12-01</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>BILL/2025/12/0001</Description>
                                     <CreditAmount>
                                         <Amount>234.00</Amount>
@@ -1284,10 +1714,9 @@ class TestLuSaftReport(TestSaftReport):
                                 <SupplierID>___ignore___</SupplierID>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>601000</AccountID>
                                     <ValueDate>2025-12-06</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
-                                    <CustomerID>___ignore___</CustomerID>
                                     <Description>[PA] product_a</Description>
                                     <DebitAmount>
                                         <Amount>100.00</Amount>
@@ -1296,7 +1725,7 @@ class TestLuSaftReport(TestSaftReport):
                                         <ExchangeRate>2.00000000</ExchangeRate>
                                     </DebitAmount>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>100.00</TaxBase>
@@ -1304,17 +1733,18 @@ class TestLuSaftReport(TestSaftReport):
                                         <TaxAmount>
                                             <Amount>17.00</Amount>
                                             <CurrencyCode>USD</CurrencyCode>
-                                            <CurrencyAmount>17.00</CurrencyAmount>
+                                            <CurrencyAmount>34.00</CurrencyAmount>
                                             <ExchangeRate>2.00000000</ExchangeRate>
                                         </TaxAmount>
                                     </TaxInformation>
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>421611</AccountID>
                                     <ValueDate>2025-12-06</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>___ignore___</Description>
                                     <DebitAmount>
                                         <Amount>17.00</Amount>
@@ -1325,16 +1755,112 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <Line>
                                     <RecordID>___ignore___</RecordID>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>441110</AccountID>
                                     <ValueDate>2025-12-06</ValueDate>
                                     <SourceDocumentID>___ignore___</SourceDocumentID>
                                     <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
                                     <Description>BILL/2025/12/0002</Description>
                                     <CreditAmount>
                                         <Amount>117.00</Amount>
                                         <CurrencyCode>USD</CurrencyCode>
                                         <CurrencyAmount>234.00</CurrencyAmount>
                                         <ExchangeRate>2.00000000</ExchangeRate>
+                                    </CreditAmount>
+                                </Line>
+                            </Transaction>
+                            <Transaction>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Period>12</Period>
+                                <PeriodYear>2025</PeriodYear>
+                                <TransactionDate>2025-12-31</TransactionDate>
+                                <TransactionType>in_invoic</TransactionType>
+                                <Description>BILL/2025/12/0003</Description>
+                                <SystemEntryDate>___ignore___</SystemEntryDate>
+                                <GLPostingDate>2025-12-31</GLPostingDate>
+                                <CustomerID>___ignore___</CustomerID>
+                                <SupplierID>___ignore___</SupplierID>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>___ignore___</AccountID>
+                                    <ValueDate>2025-12-31</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <Description>[PA] product_a</Description>
+                                    <DebitAmount>
+                                        <Amount>200.00</Amount>
+                                    </DebitAmount>
+                                    <TaxInformation>
+                                        <TaxType>___ignore___</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>200.00</TaxBase>
+                                        <TaxBaseDescription>___ignore___</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>34.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>___ignore___</AccountID>
+                                    <ValueDate>2025-12-31</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>___ignore___</Description>
+                                    <DebitAmount>
+                                        <Amount>34.00</Amount>
+                                    </DebitAmount>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>___ignore___</AccountID>
+                                    <ValueDate>2025-12-31</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>BILL/2025/12/0003</Description>
+                                    <CreditAmount>
+                                        <Amount>234.00</Amount>
+                                    </CreditAmount>
+                                </Line>
+                            </Transaction>
+                        </Journal>
+                        <Journal>
+                            <JournalID>___ignore___</JournalID>
+                            <Description>Miscellaneous Operations</Description>
+                            <Type>general</Type>
+                            <Transaction>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Period>12</Period>
+                                <PeriodYear>2025</PeriodYear>
+                                <TransactionDate>2025-12-31</TransactionDate>
+                                <TransactionType>entry</TransactionType>
+                                <Description>MISC/2025/12/0001</Description>
+                                <SystemEntryDate>___ignore___</SystemEntryDate>
+                                <GLPostingDate>2025-12-31</GLPostingDate>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>___ignore___</AccountID>
+                                    <ValueDate>2025-12-31</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>Charges line</Description>
+                                    <DebitAmount>
+                                        <Amount>100.00</Amount>
+                                    </DebitAmount>
+                                </Line>
+                                <Line>
+                                    <RecordID>___ignore___</RecordID>
+                                    <AccountID>___ignore___</AccountID>
+                                    <ValueDate>2025-12-31</ValueDate>
+                                    <SourceDocumentID>___ignore___</SourceDocumentID>
+                                    <CustomerID>___ignore___</CustomerID>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <Description>Produits line</Description>
+                                    <CreditAmount>
+                                        <Amount>100.00</Amount>
                                     </CreditAmount>
                                 </Line>
                             </Transaction>
@@ -1355,14 +1881,6 @@ class TestLuSaftReport(TestSaftReport):
                                         <Country>LU</Country>
                                     </BillingAddress>
                                 </CustomerInfo>
-                                <SupplierInfo>
-                                    <SupplierID>___ignore___</SupplierID>
-                                    <BillingAddress>
-                                        <City>Garnich</City>
-                                        <PostalCode>L-8353</PostalCode>
-                                        <Country>LU</Country>
-                                    </BillingAddress>
-                                </SupplierInfo>
                                 <Period>12</Period>
                                 <PeriodYear>2025</PeriodYear>
                                 <InvoiceDate>2025-12-01</InvoiceDate>
@@ -1370,7 +1888,7 @@ class TestLuSaftReport(TestSaftReport):
                                 <GLPostingDate>___ignore___</GLPostingDate>
                                 <TransactionID>___ignore___</TransactionID>
                                 <Line>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <OrderReferences>
                                         <OriginatingON>RINV/2025/00001</OriginatingON>
                                         <OrderDate>2025-12-01</OrderDate>
@@ -1387,7 +1905,7 @@ class TestLuSaftReport(TestSaftReport):
                                     </InvoiceLineAmount>
                                     <DebitCreditIndicator>D</DebitCreditIndicator>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>300.00</TaxBase>
@@ -1399,7 +1917,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <DocumentTotals>
                                     <TaxInformationTotals>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>300.00</TaxBase>
@@ -1422,14 +1940,6 @@ class TestLuSaftReport(TestSaftReport):
                                         <Country>LU</Country>
                                     </BillingAddress>
                                 </CustomerInfo>
-                                <SupplierInfo>
-                                    <SupplierID>___ignore___</SupplierID>
-                                    <BillingAddress>
-                                        <City>Garnich</City>
-                                        <PostalCode>L-8353</PostalCode>
-                                        <Country>LU</Country>
-                                    </BillingAddress>
-                                </SupplierInfo>
                                 <Period>12</Period>
                                 <PeriodYear>2025</PeriodYear>
                                 <InvoiceDate>2025-12-01</InvoiceDate>
@@ -1437,7 +1947,7 @@ class TestLuSaftReport(TestSaftReport):
                                 <GLPostingDate>___ignore___</GLPostingDate>
                                 <TransactionID>___ignore___</TransactionID>
                                 <Line>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>702100</AccountID>
                                     <OrderReferences>
                                         <OriginatingON>INV/2025/00002</OriginatingON>
                                         <OrderDate>2025-12-01</OrderDate>
@@ -1454,7 +1964,7 @@ class TestLuSaftReport(TestSaftReport):
                                     </InvoiceLineAmount>
                                     <DebitCreditIndicator>C</DebitCreditIndicator>
                                     <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>100.00</TaxBase>
@@ -1466,7 +1976,7 @@ class TestLuSaftReport(TestSaftReport):
                                 </Line>
                                 <DocumentTotals>
                                     <TaxInformationTotals>
-                                        <TaxType>___ignore___</TaxType>
+                                        <TaxType>TVA</TaxType>
                                         <TaxCode>___ignore___</TaxCode>
                                         <TaxPercentage>17.0</TaxPercentage>
                                         <TaxBase>100.00</TaxBase>
@@ -1481,19 +1991,11 @@ class TestLuSaftReport(TestSaftReport):
                             </Invoice>
                         </SalesInvoices>
                         <PurchaseInvoices>
-                            <NumberOfEntries>2</NumberOfEntries>
-                            <TotalDebit>300.00</TotalDebit>
+                            <NumberOfEntries>3</NumberOfEntries>
+                            <TotalDebit>500.00</TotalDebit>
                             <TotalCredit>0.00</TotalCredit>
                             <Invoice>
                                 <InvoiceNo>BILL/2025/12/0001</InvoiceNo>
-                                <CustomerInfo>
-                                    <CustomerID>___ignore___</CustomerID>
-                                    <BillingAddress>
-                                        <City>Garnich</City>
-                                        <PostalCode>L-8353</PostalCode>
-                                        <Country>LU</Country>
-                                    </BillingAddress>
-                                </CustomerInfo>
                                 <SupplierInfo>
                                     <SupplierID>___ignore___</SupplierID>
                                     <BillingAddress>
@@ -1509,7 +2011,7 @@ class TestLuSaftReport(TestSaftReport):
                                 <GLPostingDate>___ignore___</GLPostingDate>
                                 <TransactionID>___ignore___</TransactionID>
                                 <Line>
-                                    <AccountID>___ignore___</AccountID>
+                                    <AccountID>601000</AccountID>
                                     <OrderReferences>
                                         <OriginatingON>BILL/2025/12/0001</OriginatingON>
                                         <OrderDate>2025-12-01</OrderDate>
@@ -1520,6 +2022,133 @@ class TestLuSaftReport(TestSaftReport):
                                     <InvoiceUOM>Units</InvoiceUOM>
                                     <UnitPrice>1.00</UnitPrice>
                                     <TaxPointDate>2025-12-01</TaxPointDate>
+                                    <Description>[PA] product_a</Description>
+                                    <InvoiceLineAmount>
+                                        <Amount>200.00</Amount>
+                                    </InvoiceLineAmount>
+                                    <DebitCreditIndicator>D</DebitCreditIndicator>
+                                    <TaxInformation>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>200.00</TaxBase>
+                                        <TaxBaseDescription>___ignore___</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>34.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <DocumentTotals>
+                                    <TaxInformationTotals>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>200.00</TaxBase>
+                                        <TaxBaseDescription>___ignore___</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>34.00</Amount>
+                                        </TaxAmount>
+                                    </TaxInformationTotals>
+                                    <NetTotal>-200.00</NetTotal>
+                                    <GrossTotal>-234.00</GrossTotal>
+                                </DocumentTotals>
+                            </Invoice>
+                            <Invoice>
+                                <InvoiceNo>BILL/2025/12/0002</InvoiceNo>
+                                <SupplierInfo>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <BillingAddress>
+                                        <City>Garnich</City>
+                                        <PostalCode>L-8353</PostalCode>
+                                        <Country>LU</Country>
+                                    </BillingAddress>
+                                </SupplierInfo>
+                                <Period>12</Period>
+                                <PeriodYear>2025</PeriodYear>
+                                <InvoiceDate>2025-12-03</InvoiceDate>
+                                <InvoiceType>in_invoic</InvoiceType>
+                                <GLPostingDate>___ignore___</GLPostingDate>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Line>
+                                    <AccountID>601000</AccountID>
+                                    <OrderReferences>
+                                        <OriginatingON>BILL/2025/12/0002</OriginatingON>
+                                        <OrderDate>2025-12-03</OrderDate>
+                                    </OrderReferences>
+                                    <ProductCode>PA</ProductCode>
+                                    <ProductDescription>[PA] product_a</ProductDescription>
+                                    <Quantity>200.0</Quantity>
+                                    <InvoiceUOM>Units</InvoiceUOM>
+                                    <UnitPrice>0.50</UnitPrice>
+                                    <TaxPointDate>2025-12-03</TaxPointDate>
+                                    <Description>[PA] product_a</Description>
+                                    <InvoiceLineAmount>
+                                        <Amount>100.00</Amount>
+                                        <CurrencyCode>USD</CurrencyCode>
+                                        <CurrencyAmount>200.00</CurrencyAmount>
+                                        <ExchangeRate>2.00000000</ExchangeRate>
+                                    </InvoiceLineAmount>
+                                    <DebitCreditIndicator>D</DebitCreditIndicator>
+                                    <TaxInformation>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>100.00</TaxBase>
+                                        <TaxBaseDescription>___ignore___</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>17.00</Amount>
+                                            <CurrencyCode>USD</CurrencyCode>
+                                            <CurrencyAmount>34.00</CurrencyAmount>
+                                            <ExchangeRate>2.00000000</ExchangeRate>
+                                        </TaxAmount>
+                                    </TaxInformation>
+                                </Line>
+                                <DocumentTotals>
+                                    <TaxInformationTotals>
+                                        <TaxType>TVA</TaxType>
+                                        <TaxCode>___ignore___</TaxCode>
+                                        <TaxPercentage>17.0</TaxPercentage>
+                                        <TaxBase>100.00</TaxBase>
+                                        <TaxBaseDescription>___ignore___</TaxBaseDescription>
+                                        <TaxAmount>
+                                            <Amount>17.00</Amount>
+                                            <CurrencyCode>USD</CurrencyCode>
+                                            <CurrencyAmount>34.00</CurrencyAmount>
+                                            <ExchangeRate>2.00000000</ExchangeRate>
+                                        </TaxAmount>
+                                    </TaxInformationTotals>
+                                    <NetTotal>-100.00</NetTotal>
+                                    <GrossTotal>-117.00</GrossTotal>
+                                </DocumentTotals>
+                            </Invoice>
+                            <Invoice>
+                                <InvoiceNo>BILL/2025/12/0003</InvoiceNo>
+                                <SupplierInfo>
+                                    <SupplierID>___ignore___</SupplierID>
+                                    <BillingAddress>
+                                        <City>Garnich</City>
+                                        <PostalCode>L-8353</PostalCode>
+                                        <Country>LU</Country>
+                                    </BillingAddress>
+                                </SupplierInfo>
+                                <Period>12</Period>
+                                <PeriodYear>2025</PeriodYear>
+                                <InvoiceDate>2025-12-31</InvoiceDate>
+                                <InvoiceType>in_invoic</InvoiceType>
+                                <GLPostingDate>___ignore___</GLPostingDate>
+                                <TransactionID>___ignore___</TransactionID>
+                                <Line>
+                                    <AccountID>___ignore___</AccountID>
+                                    <OrderReferences>
+                                        <OriginatingON>BILL/2025/12/0003</OriginatingON>
+                                        <OrderDate>2025-12-31</OrderDate>
+                                    </OrderReferences>
+                                    <ProductCode>PA</ProductCode>
+                                    <ProductDescription>[PA] product_a</ProductDescription>
+                                    <Quantity>200.0</Quantity>
+                                    <InvoiceUOM>Units</InvoiceUOM>
+                                    <UnitPrice>1.00</UnitPrice>
+                                    <TaxPointDate>2025-12-31</TaxPointDate>
                                     <Description>[PA] product_a</Description>
                                     <InvoiceLineAmount>
                                         <Amount>200.00</Amount>
@@ -1549,82 +2178,6 @@ class TestLuSaftReport(TestSaftReport):
                                     </TaxInformationTotals>
                                     <NetTotal>-200.00</NetTotal>
                                     <GrossTotal>-234.00</GrossTotal>
-                                </DocumentTotals>
-                            </Invoice>
-                            <Invoice>
-                                <InvoiceNo>BILL/2025/12/0002</InvoiceNo>
-                                <CustomerInfo>
-                                    <CustomerID>___ignore___</CustomerID>
-                                    <BillingAddress>
-                                        <City>Garnich</City>
-                                        <PostalCode>L-8353</PostalCode>
-                                        <Country>LU</Country>
-                                    </BillingAddress>
-                                </CustomerInfo>
-                                <SupplierInfo>
-                                    <SupplierID>___ignore___</SupplierID>
-                                    <BillingAddress>
-                                        <City>Garnich</City>
-                                        <PostalCode>L-8353</PostalCode>
-                                        <Country>LU</Country>
-                                    </BillingAddress>
-                                </SupplierInfo>
-                                <Period>12</Period>
-                                <PeriodYear>2025</PeriodYear>
-                                <InvoiceDate>2025-12-03</InvoiceDate>
-                                <InvoiceType>in_invoic</InvoiceType>
-                                <GLPostingDate>___ignore___</GLPostingDate>
-                                <TransactionID>___ignore___</TransactionID>
-                                <Line>
-                                    <AccountID>___ignore___</AccountID>
-                                    <OrderReferences>
-                                        <OriginatingON>BILL/2025/12/0002</OriginatingON>
-                                        <OrderDate>2025-12-03</OrderDate>
-                                    </OrderReferences>
-                                    <ProductCode>PA</ProductCode>
-                                    <ProductDescription>[PA] product_a</ProductDescription>
-                                    <Quantity>200.0</Quantity>
-                                    <InvoiceUOM>Units</InvoiceUOM>
-                                    <UnitPrice>0.50</UnitPrice>
-                                    <TaxPointDate>2025-12-03</TaxPointDate>
-                                    <Description>[PA] product_a</Description>
-                                    <InvoiceLineAmount>
-                                        <Amount>100.00</Amount>
-                                        <CurrencyCode>USD</CurrencyCode>
-                                        <CurrencyAmount>200.00</CurrencyAmount>
-                                        <ExchangeRate>2.00000000</ExchangeRate>
-                                    </InvoiceLineAmount>
-                                    <DebitCreditIndicator>D</DebitCreditIndicator>
-                                    <TaxInformation>
-                                        <TaxType>___ignore___</TaxType>
-                                        <TaxCode>___ignore___</TaxCode>
-                                        <TaxPercentage>17.0</TaxPercentage>
-                                        <TaxBase>100.00</TaxBase>
-                                        <TaxBaseDescription>___ignore___</TaxBaseDescription>
-                                        <TaxAmount>
-                                            <Amount>17.00</Amount>
-                                            <CurrencyCode>USD</CurrencyCode>
-                                            <CurrencyAmount>17.00</CurrencyAmount>
-                                            <ExchangeRate>2.00000000</ExchangeRate>
-                                        </TaxAmount>
-                                    </TaxInformation>
-                                </Line>
-                                <DocumentTotals>
-                                    <TaxInformationTotals>
-                                        <TaxType>___ignore___</TaxType>
-                                        <TaxCode>___ignore___</TaxCode>
-                                        <TaxPercentage>17.0</TaxPercentage>
-                                        <TaxBase>100.00</TaxBase>
-                                        <TaxBaseDescription>___ignore___</TaxBaseDescription>
-                                        <TaxAmount>
-                                            <Amount>17.00</Amount>
-                                            <CurrencyCode>USD</CurrencyCode>
-                                            <CurrencyAmount>34.00</CurrencyAmount>
-                                            <ExchangeRate>2.00000000</ExchangeRate>
-                                        </TaxAmount>
-                                    </TaxInformationTotals>
-                                    <NetTotal>-100.00</NetTotal>
-                                    <GrossTotal>-117.00</GrossTotal>
                                 </DocumentTotals>
                             </Invoice>
                         </PurchaseInvoices>
